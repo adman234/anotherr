@@ -31,15 +31,30 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"   # the python3 in the ubuntu24.04 base image
           cache: pip
+      # The Ubuntu mirrors are the usual cause of red runs here, so keep the downloaded .deb
+      # files in the Actions cache and only go to a mirror when the cache misses or no longer fits.
+      - name: Cache key for the system tools
+        id: debkey
+        run: echo "key=debs-$(. /etc/os-release && echo "$ID-$VERSION_ID")-ffmpeg-tesseract-mkvtoolnix-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/debs
+          key: ${{ steps.debkey.outputs.key }}
       - name: System tools the tests need (without them the media tests are skipped)
         timeout-minutes: 14  # a hung Ubuntu mirror should fail fast, not block a merge for half an hour
         run: |
+          # Cache hit: install the saved packages without touching a mirror.
+          if ls ~/debs/*.deb >/dev/null 2>&1 && sudo dpkg -i ~/debs/*.deb >/dev/null \
+             && command -v ffmpeg tesseract mkvmerge >/dev/null; then
+            echo "installed from the cache"; exit 0
+          fi
           # The runner's Azure mirror and the main archive both stop answering at times,
           # so after a failure point every Ubuntu source at the next mirror and try again.
           files="/etc/apt/apt-mirrors.txt /etc/apt/sources.list.d/*.sources /etc/apt/sources.list"
@@ -50,7 +65,8 @@ jobs:
             fi
             sudo timeout 150 apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=20 \
               && sudo timeout 240 apt-get install -y --no-install-recommends -o Acquire::Retries=2 \
-                 ffmpeg tesseract-ocr fonts-dejavu-core mkvtoolnix && exit 0
+                 ffmpeg tesseract-ocr fonts-dejavu-core mkvtoolnix \
+              && { mkdir -p ~/debs && cp /var/cache/apt/archives/*.deb ~/debs/ 2>/dev/null || true; exit 0; }
           done
           exit 1
       - run: pip install -r requirements.txt pytest
@@ -61,6 +77,7 @@ jobs:
     # Pull requests only run the tests; images are published from main and tags.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Free disk space (CUDA base image is large)
